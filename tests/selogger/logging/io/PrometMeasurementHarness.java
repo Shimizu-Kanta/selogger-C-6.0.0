@@ -140,7 +140,7 @@ public class PrometMeasurementHarness {
 		ProposedMethodBuffer.disableStats();
 
 		r.trims = logger.getTrimCount();
-		r.finalCap = logger.getCurrentCap();
+		r.finalCap = logger.getLastCap();
 		r.zeroCapReached = logger.isZeroCapReached();
 
 		for (ProposedMethodBuffer b: getBuffers(logger)) {

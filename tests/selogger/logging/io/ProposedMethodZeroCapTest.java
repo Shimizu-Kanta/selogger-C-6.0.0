@@ -215,7 +215,7 @@ public class ProposedMethodZeroCapTest {
 		}
 		normal.close();
 		String normalJson = readTrace(normal);
-		Assert.assertTrue("format field must be unchanged", normalJson.startsWith("{ \"format\":\"promet\", \"events\": ["));
+		Assert.assertTrue("format field must be unchanged", normalJson.startsWith("{ \"format\":\"promet\", \"keepK\":false, \"trimCount\":0, \"lastCap\":1000, \"events\": ["));
 		Assert.assertFalse("no extra field when the cap never became 0", normalJson.contains("zeroCapReached"));
 
 		// 退化したら zeroCapReached が付く。既存キーは変えない。
@@ -224,7 +224,7 @@ public class ProposedMethodZeroCapTest {
 		degenerate.close();
 		String degenerateJson = readTrace(degenerate);
 		Assert.assertTrue("zeroCapReached must be added at the top level",
-				degenerateJson.startsWith("{ \"format\":\"promet\", \"zeroCapReached\":true, \"events\": ["));
+				degenerateJson.startsWith("{ \"format\":\"promet\", \"zeroCapReached\":true, \"keepK\":false, \"trimCount\":"));
 
 		// abort した場合も同じフィールドが付く。
 		ProposedMethodLogger aborted = newLogger(100, 80, true, null);

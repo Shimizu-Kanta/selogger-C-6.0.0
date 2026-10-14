@@ -68,6 +68,15 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 	private int trimCount;
 
 	/**
+	 * 直近の global trim で二分探索により決まった共通上限 k。keepK の真偽に関係なく更新する。
+	 *
+	 * <p>currentCap は keepK が真のときしか更新されない（偽なら常に全体容量のまま）ので、
+	 * 「最終的な k」の記録にはこちらを使う。trim が一度も起きていなければ全体容量。
+	 * 余り枠の再配分により、実際の保持件数が lastCap + 1 になる buffer はあり得る。</p>
+	 */
+	private int lastCap;
+
+	/**
 	 * 共通上限 cap が 0 になったとき（1 命令あたり 1 件すら保持できない退化ケース）に、
 	 * トレースの保存自体を諦めるかどうか（promet の abortonzerok オプション）。
 	 *
@@ -196,6 +205,7 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 		this.outputJson = outputJson;
 		this.keepK = keepK;
 		this.currentCap = this.bufferSize;
+		this.lastCap = this.bufferSize;
 		this.logger = errorLogger;
 
 		if (this.keepObject == PrometObjectRecordingStrategy.Id) {
@@ -474,6 +484,7 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 
 		// 手順4: cap の二分探索。
 		int cap = findGlobalCap(sizes, prefixSums, targetTotal);
+		lastCap = cap;
 
 		// 手順4b: cap == 0 は、イベント種類が多すぎて 1 種類あたり 1 件すら
 		// 保持できない退化ケース（論文 3.2 節）。
@@ -645,16 +656,23 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 	}
 
 	/**
-	 * 共通上限が 0 になったことがある場合だけ、トップレベルに zeroCapReached を足す。
+	 * トップレベルに promet の実行統計を足す。既存キーは変更せず追加のみ。
 	 *
-	 * <p>既存キーは変更せず追加のみ。0 にならない通常の実行では何も書かないので、
-	 * 出力は本オプション導入前と一致する。</p>
+	 * <ul>
+	 * <li>zeroCapReached: 共通上限が 0 になったことがある場合だけ出力する</li>
+	 * <li>keepK: keepk オプションの値（比較実験でトレース単体から条件を判別するため）</li>
+	 * <li>trimCount: global trim の実行回数（resetTrace でもリセットしない累積値）</li>
+	 * <li>lastCap: 直近の global trim で決まった共通上限 k。trim が無ければ全体容量 L</li>
+	 * </ul>
 	 */
 	@Override
 	protected void writeTopLevelFields(PrintWriter w) {
 		if (zeroCapReached) {
 			w.write(", \"zeroCapReached\":true");
 		}
+		w.write(", \"keepK\":" + keepK);
+		w.write(", \"trimCount\":" + trimCount);
+		w.write(", \"lastCap\":" + lastCap);
 	}
 
 	/**
@@ -685,6 +703,13 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 		return currentCap;
 	}
 
+	/**
+	 * @return 直近の global trim で決まった共通上限 k（keepK に関係なく更新）。trim が無ければ全体容量
+	 */
+	public synchronized int getLastCap() {
+		return lastCap;
+	}
+
 	@Override
 	protected void writeAttributes(JsonBuffer json, DataInfo d) {
 		ProposedMethodBuffer buf = buffers.get(d.getDataId());
@@ -708,6 +733,7 @@ public class ProposedMethodLogger extends AbstractEventLogger implements IEventL
 			// そうしないと、空になった直後の区間まで前の区間の k で制限され続ける。
 			// trimCount は測定用の累積カウンタなのでリセットしない。
 			currentCap = bufferSize;
+			lastCap = bufferSize;
 		}
 	}
 
