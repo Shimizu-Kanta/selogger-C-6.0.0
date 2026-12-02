@@ -3,6 +3,7 @@ package selogger.logging.io;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLong;
 
 import selogger.logging.io.ProposedMethodLogger.PrometObjectRecordingStrategy;
 import selogger.logging.util.JsonBuffer;
@@ -18,10 +19,50 @@ public class ProposedMethodBuffer {
 
 	private static final int DEFAULT_CAPACITY = 32;
 
-	/** この buffer が物理的に保持し得る最大数。通常は全体容量と同じ値が渡される。 */
-	private int bufferSize;
+	// --- 計測用の統計 ---
+	// 既定では無効で、tests/ 配下の計測ハーネス（PrometMeasurementHarness）から
+	// 明示的に有効にしたときだけ数える。有効判定は trim / 配列拡張 / buffer 生成という
+	// 元から O(n) の処理の中でしか行わないので、記録経路には影響しない。
 
-	/** 現在の配列の物理サイズ */
+	private static boolean statsEnabled = false;
+	private static final AtomicLong copiedRecords = new AtomicLong();
+	private static final AtomicLong allocatedArrays = new AtomicLong();
+
+	/** 計測を有効にし、カウンタを 0 に戻す。単一スレッドでの計測を想定している。 */
+	public static void enableStats() {
+		statsEnabled = true;
+		copiedRecords.set(0);
+		allocatedArrays.set(0);
+	}
+
+	public static void disableStats() {
+		statsEnabled = false;
+	}
+
+	/** @return trim / 詰め直しでコピーされたレコード数の累計（値・seqnum・thread をまとめて 1 件と数える） */
+	public static long getCopiedRecords() {
+		return copiedRecords.get();
+	}
+
+	/** @return 確保された配列の本数の累計（buffer 生成・配列拡張・trim をすべて含む） */
+	public static long getAllocatedArrays() {
+		return allocatedArrays.get();
+	}
+
+	/**
+	 * この buffer が論理的に保持し得る最大数、かつリングの法（modulus）。
+	 *
+	 * <p>物理配列サイズ {@link #capacity} とは別物であることに注意。
+	 * capacity は必要に応じて retentionLimit まで倍々に伸びる作業用の配列長で、
+	 * retentionLimit は「何件まで残すか」という論理的な上限である。</p>
+	 *
+	 * <p>{@link #setRetentionLimit(int)} で後から下げられる（promet の keepk 有効時に、
+	 * global trim で決まった共通上限 k を各 buffer に効かせるために使う）。
+	 * 下げても capacity は縮めない。</p>
+	 */
+	private int retentionLimit;
+
+	/** 現在の配列の物理サイズ。retentionLimit を下げても縮めない。 */
 	private int capacity;
 
 	/** 次に書き込む物理インデックス */
@@ -48,13 +89,40 @@ public class ProposedMethodBuffer {
 	/**
 	 * バッファを作成します。
 	 */
-	public ProposedMethodBuffer(Class<?> type, int bufferSize, PrometObjectRecordingStrategy keepObject) {
-		this.bufferSize = Math.max(1, bufferSize);
-		this.capacity = Math.min(DEFAULT_CAPACITY, this.bufferSize);
-		this.array = Array.newInstance(type, capacity);
+	public ProposedMethodBuffer(Class<?> type, int retentionLimit, PrometObjectRecordingStrategy keepObject) {
+		this.retentionLimit = Math.max(1, retentionLimit);
+		this.capacity = Math.min(DEFAULT_CAPACITY, this.retentionLimit);
+		this.array = newValueArray(type, capacity);
 		this.seqnums = new long[capacity];
 		this.threads = new int[capacity];
 		this.keepObject = keepObject;
+		if (statsEnabled) allocatedArrays.addAndGet(3);
+	}
+
+	/**
+	 * 要素型 type の配列を size 件ぶん確保する。
+	 *
+	 * expandValueArray と同じ型分岐スタイルで、promet が実際に使う型
+	 * （8種のプリミティブ / ObjectId / Object）をリフレクションなしで確保する。
+	 * trim のたびに呼ばれるため、ここでリフレクションを使わないことに意味がある。
+	 *
+	 * 最後の Array.newInstance だけは残している。コンストラクタが任意の Class&lt;?&gt; を
+	 * 受け取る API になっており、上記以外の要素型（テスト等で String.class を渡す場合など）
+	 * でも配列の実要素型を保つ必要があるため。ProposedMethodLogger から渡ってくるのは
+	 * 上記10種のみなので、この分岐は通常の記録経路では実行されない。
+	 */
+	private static Object newValueArray(Class<?> type, int size) {
+		if (type == int.class) return new int[size];
+		if (type == long.class) return new long[size];
+		if (type == float.class) return new float[size];
+		if (type == double.class) return new double[size];
+		if (type == char.class) return new char[size];
+		if (type == short.class) return new short[size];
+		if (type == byte.class) return new byte[size];
+		if (type == boolean.class) return new boolean[size];
+		if (type == ObjectId.class) return new ObjectId[size];
+		if (type == Object.class) return new Object[size];
+		return Array.newInstance(type, size);
 	}
 
 	/**
@@ -64,22 +132,23 @@ public class ProposedMethodBuffer {
 	private int getNextIndex() {
 		count++;
 
-		// bufferSize に達するまでは必要に応じて物理配列を拡張
-		if (storedSize >= capacity && capacity < bufferSize) {
-			capacity = Math.min(capacity * 2, bufferSize);
+		// retentionLimit に達するまでは必要に応じて物理配列を拡張
+		if (storedSize >= capacity && capacity < retentionLimit) {
+			capacity = Math.min(capacity * 2, retentionLimit);
 			this.seqnums = Arrays.copyOf(this.seqnums, capacity);
 			this.threads = Arrays.copyOf(this.threads, capacity);
 			expandValueArray(capacity);
+			if (statsEnabled) allocatedArrays.addAndGet(3);
 		}
 
 		int next = nextPos;
 
-		if (storedSize < bufferSize) {
+		if (storedSize < retentionLimit) {
 			storedSize++;
 		}
 
 		nextPos++;
-		if (nextPos >= bufferSize) {
+		if (nextPos >= retentionLimit) {
 			nextPos = 0;
 		}
 
@@ -188,27 +257,177 @@ public class ProposedMethodBuffer {
 
 		int currentSize = size();
 		int actualTrim = Math.min(trimCount, currentSize);
-		int newSize = currentSize - actualTrim;
+		rebuildLinear(currentSize - actualTrim);
+	}
 
-		Object newArray = Array.newInstance(array.getClass().getComponentType(), capacity);
+	/**
+	 * 新しい側 keepNewest 件だけを、物理インデックス 0..keepNewest-1 に論理順で並べ直す。
+	 *
+	 * <p>実行後は必ず非折り返し状態（nextPos == storedSize）になるので、
+	 * 以降 getPos は恒等写像として振る舞う。</p>
+	 *
+	 * <p>keepNewest == storedSize を渡すと、削除せずに並べ替えだけを行う。
+	 * {@link #setRetentionLimit(int)} がリングの法を変える前に使う。</p>
+	 *
+	 * @param keepNewest 残す件数（0 &lt;= keepNewest &lt;= storedSize）
+	 */
+	private void rebuildLinear(int keepNewest) {
+		// 削る件数。残すのは論理位置 dropped..storedSize-1。
+		int dropped = storedSize - keepNewest;
+
+		// 確保サイズは capacity のまま維持する。keepNewest まで縮めると、その後の再成長で
+		// expandValueArray が繰り返し走るため。
+		Object newArray = newValueArray(array.getClass().getComponentType(), capacity);
 		long[] newSeqnums = new long[capacity];
 		int[] newThreads = new int[capacity];
 
-		for (int i = 0; i < newSize; i++) {
-			int oldIdx = getPos(actualTrim + i);
-			Array.set(newArray, i, Array.get(array, oldIdx));
-			newSeqnums[i] = seqnums[oldIdx];
-			newThreads[i] = threads[oldIdx];
-		}
+		// リングが折り返している場合があるので、copyRange が最大2区間に分けて
+		// System.arraycopy でコピーする。
+		copyRange(array, newArray, dropped, keepNewest);
+		copyRange(seqnums, newSeqnums, dropped, keepNewest);
+		copyRange(threads, newThreads, dropped, keepNewest);
 
 		array = newArray;
 		seqnums = newSeqnums;
 		threads = newThreads;
 
-		storedSize = newSize;
-		nextPos = newSize;
+		storedSize = keepNewest;
+		nextPos = keepNewest;
+
+		if (statsEnabled) {
+			allocatedArrays.addAndGet(3);
+			copiedRecords.addAndGet(keepNewest);
+		}
 
 		// count は累積発生回数なので変更しない
+	}
+
+	/**
+	 * この buffer の保持上限を newLimit に変更する。
+	 *
+	 * <p>promet の keepk 有効時に、global trim で決まった共通上限 k を
+	 * 各 buffer に効かせ続けるために使う。上限に達した buffer への追記は
+	 * 最古のイベントを上書きするだけになり、全体保持件数が増えなくなるので、
+	 * global trim の実行頻度が下がる。</p>
+	 *
+	 * <p>現在の storedSize より小さい値は受け付けない。呼び出し側が先に
+	 * {@link #trimToSize(int)} で件数を落としておくこと。storedSize を下回る値が
+	 * 渡された場合は storedSize まで引き上げて適用する
+	 * （storedSize &gt; retentionLimit という不整合を作らないため）。</p>
+	 *
+	 * <p>物理配列サイズ {@link #capacity} は縮めない。上限だけを下げる。</p>
+	 *
+	 * @param newLimit 新しい保持上限。1 未満は 1 に切り上げる
+	 */
+	public synchronized void setRetentionLimit(int newLimit) {
+		newLimit = Math.max(1, newLimit);
+		newLimit = Math.max(newLimit, storedSize);
+
+		if (newLimit == retentionLimit) return;
+
+		// getPos / copyRange はリングの法として retentionLimit を使うので、
+		// 法を変える前に非折り返し状態へ直しておく必要がある。
+		// 折り返しているのは storedSize == retentionLimit のときだけ。
+		if (storedSize == retentionLimit) {
+			rebuildLinear(storedSize);
+		}
+
+		retentionLimit = newLimit;
+
+		// 上限を下げた場合、nextPos が新上限以上になっていることがある。
+		if (nextPos >= retentionLimit) {
+			nextPos %= retentionLimit;
+		}
+	}
+
+	/**
+	 * @return 現在の保持上限
+	 */
+	public synchronized int getRetentionLimit() {
+		return retentionLimit;
+	}
+
+	/**
+	 * 値を保存せずに、発生回数だけを 1 増やす。
+	 *
+	 * <p>promet が abortonzerok によりトレースの保存を諦めたあと、
+	 * freq の集計だけを続けるために使う。</p>
+	 */
+	public synchronized void countOnly() {
+		count++;
+	}
+
+	/**
+	 * 保持している値を捨て、配列を最小サイズまで縮めてメモリを解放する。
+	 * 累積発生回数 count は保持する。
+	 *
+	 * <p>promet が abortonzerok によりトレースの保存を諦めたときに使う。
+	 * 以降この buffer に値を追加しないことは呼び出し側の責務
+	 * （ProposedMethodLogger は保存停止後 {@link #countOnly()} しか呼ばない）。
+	 * 万一追加されても不変条件は壊れず、その 1 件が保持されるだけである。</p>
+	 */
+	public synchronized void releaseStorage() {
+		storedSize = 0;
+		nextPos = 0;
+		retentionLimit = 1;
+		capacity = 1;
+		array = newValueArray(array.getClass().getComponentType(), 1);
+		seqnums = new long[1];
+		threads = new int[1];
+		if (statsEnabled) allocatedArrays.addAndGet(3);
+	}
+
+	/**
+	 * 論理位置 from から len 件を、src の該当区間から dst の先頭へコピーする。
+	 *
+	 * <p>src はリングとして折り返している可能性があるため、{@link #getPos(int)} の統一形
+	 * getPos(i) == (base + i) % retentionLimit にもとづいて最大2区間に分割する。</p>
+	 * <ul>
+	 * <li>折り返しなし → arraycopy 1回</li>
+	 * <li>折り返しあり → 末尾側（physStart..retentionLimit-1）と先頭側（0..）で arraycopy 2回</li>
+	 * </ul>
+	 *
+	 * <p>コピー先 dst は論理順（最古が先頭）に詰め直されるので、呼び出し側は
+	 * storedSize / nextPos を len に更新すること。</p>
+	 *
+	 * <p>src と dst は同じ要素型の配列であること。値配列・seqnums・threads で
+	 * 同じ区間計算を共有するために引数型を Object にしている。</p>
+	 *
+	 * @param src  コピー元のリング配列
+	 * @param dst  コピー先の配列（長さは len 以上）
+	 * @param from コピーを開始する論理位置（最古 = 0）
+	 * @param len  コピーする件数
+	 */
+	private void copyRange(Object src, Object dst, int from, int len) {
+		if (len <= 0) return;
+
+		int physStart = getPos(from);
+		int firstLen = Math.min(len, retentionLimit - physStart);
+
+		typedArrayCopy(src, physStart, dst, 0, firstLen);
+		if (firstLen < len) {
+			// 折り返し分。リングの先頭から残りをコピーする。
+			typedArrayCopy(src, 0, dst, firstLen, len - firstLen);
+		}
+	}
+
+	/**
+	 * 要素型ごとに分岐して System.arraycopy を呼ぶ。
+	 *
+	 * expandValueArray と同じ instanceof による型分岐スタイル。
+	 * 静的な要素型が確定するのでボクシングが起こらず、C2 が型ごとの高速な
+	 * コピーへインライン展開できる。
+	 */
+	private static void typedArrayCopy(Object src, int srcPos, Object dst, int dstPos, int len) {
+		if (src instanceof int[]) System.arraycopy((int[])src, srcPos, (int[])dst, dstPos, len);
+		else if (src instanceof long[]) System.arraycopy((long[])src, srcPos, (long[])dst, dstPos, len);
+		else if (src instanceof float[]) System.arraycopy((float[])src, srcPos, (float[])dst, dstPos, len);
+		else if (src instanceof double[]) System.arraycopy((double[])src, srcPos, (double[])dst, dstPos, len);
+		else if (src instanceof char[]) System.arraycopy((char[])src, srcPos, (char[])dst, dstPos, len);
+		else if (src instanceof short[]) System.arraycopy((short[])src, srcPos, (short[])dst, dstPos, len);
+		else if (src instanceof byte[]) System.arraycopy((byte[])src, srcPos, (byte[])dst, dstPos, len);
+		else if (src instanceof boolean[]) System.arraycopy((boolean[])src, srcPos, (boolean[])dst, dstPos, len);
+		else System.arraycopy((Object[])src, srcPos, (Object[])dst, dstPos, len);
 	}
 
 	/**
@@ -246,25 +465,59 @@ public class ProposedMethodBuffer {
 	}
 
 	/**
-	 * 論理的な i 番目（最古=0）の物理インデックスを計算する。
+	 * 論理的な i 番目（最古 = 0、0 &lt;= i &lt; storedSize）に対応する物理インデックスを返す。
+	 *
+	 * <p>仕様:</p>
+	 * <ul>
+	 * <li>storedSize &lt; retentionLimit のとき（リングがまだ一周していない）、イベントは物理
+	 *     インデックス 0..storedSize-1 に発生順で並び、nextPos == storedSize である。
+	 *     よって getPos(i) == i（恒等写像）。</li>
+	 * <li>storedSize == retentionLimit のとき（リングが埋まっている）、nextPos は次の書き込み先
+	 *     であり同時に最古の要素を指す。よって getPos(i) == (nextPos + i) % retentionLimit。</li>
+	 * </ul>
+	 *
+	 * <p>base = (storedSize &lt; retentionLimit) ? 0 : nextPos とおくと、両者は
+	 * getPos(i) == (base + i) % retentionLimit と統一的に書ける。前者では
+	 * base + i == i &lt; storedSize &lt;= capacity なので剰余が恒等になるためである。
+	 * {@link #copyRange(Object, Object, int, int)} はこの統一形を前提に、
+	 * 法 retentionLimit での折り返し位置を計算している。</p>
+	 *
+	 * <p>不変条件: storedSize &lt;= capacity かつ storedSize &lt;= retentionLimit。
+	 * capacity と retentionLimit の大小関係は固定されていない
+	 * （{@link #setRetentionLimit(int)} は上限だけを下げ、配列は縮めないため
+	 * capacity &gt; retentionLimit になり得る）。</p>
+	 *
+	 * <p>返り値が物理配列の範囲内に収まる理由:</p>
+	 * <ul>
+	 * <li>非折り返し時は i &lt; storedSize &lt;= capacity。</li>
+	 * <li>折り返し時は storedSize == retentionLimit と storedSize &lt;= capacity から
+	 *     retentionLimit &lt;= capacity が従うので、法 retentionLimit の剰余は
+	 *     必ず capacity 未満になる。</li>
+	 * </ul>
 	 */
 	private int getPos(int i) {
-		if (storedSize < bufferSize) {
+		if (storedSize < retentionLimit) {
 			return i;
 		}
 
-		return (nextPos + i) % bufferSize;
+		return (nextPos + i) % retentionLimit;
 	}
 
 	/**
 	 * CSV形式での文字列表現を生成します。
+	 *
+	 * <p>カラム数はヘッダ（ProposedMethodLogger.getColumnNames）と揃える必要があるため、
+	 * この buffer 自身の retentionLimit ではなく、呼び出し側が指定した columns で埋める。
+	 * keepk 有効時は retentionLimit が buffer ごとに異なり得るため、ここを
+	 * retentionLimit にすると行ごとにカラム数がずれてしまう。</p>
+	 *
+	 * @param columns ヘッダの value/seqnum/thread 組の数（= 全体容量 size）
 	 */
-	@Override
-	public synchronized String toString() {
+	public synchronized String toCsvString(int columns) {
 		StringBuilder buf = new StringBuilder();
 		buf.append(count()).append(",").append(size());
 		int currentSize = size();
-		for (int i = 0; i < bufferSize; i++) {
+		for (int i = 0; i < columns; i++) {
 			buf.append(",");
 			if (i < currentSize) {
 				int idx = getPos(i);
@@ -277,6 +530,15 @@ public class ProposedMethodBuffer {
 			}
 		}
 		return buf.toString();
+	}
+
+	/**
+	 * CSV形式での文字列表現を生成します。デバッグ用。
+	 * トレース出力には、カラム数を明示できる {@link #toCsvString(int)} を使うこと。
+	 */
+	@Override
+	public synchronized String toString() {
+		return toCsvString(retentionLimit);
 	}
 
 	/**
