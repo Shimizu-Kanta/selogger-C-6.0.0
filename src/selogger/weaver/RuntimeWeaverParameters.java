@@ -130,6 +130,31 @@ public class RuntimeWeaverParameters {
 	 */
 	private boolean abortOnZeroK = false;
 
+	/**
+	 * 容量制御モード（format=prometbyte）の容量 B（バイト）。未指定・不正な値なら -1。
+	 */
+	private long capacity = -1;
+
+	/**
+	 * capacity= に指定された文字列（エラーメッセージ用）。
+	 */
+	private String capacityOption = null;
+
+	/**
+	 * 容量制御モードで、メソッド情報を methods 一覧にまとめるかどうか。
+	 */
+	private boolean compressMethods = true;
+
+	/**
+	 * 容量制御モードで、オブジェクトの型名・文字列を objects 一覧にまとめるかどうか。
+	 */
+	private boolean compressObjects = true;
+
+	/**
+	 * 容量制御モードで、容量に収まる場合だけ各イベント種類の最新1件を残すかどうか。
+	 */
+	private boolean keepLatest = true;
+
 	public RuntimeWeaverParameters(String args) {
 		if (args == null)
 			args = "";
@@ -245,6 +270,8 @@ public class RuntimeWeaverParameters {
 					mode = Mode.FixedSize;
 				} else if (opt.equals("proposed") || opt.equals("promet")) {
 					mode = Mode.Proposed;
+				} else if (opt.equals("prometbyte") || opt.equals("promet-byte")) {
+					mode = Mode.ByteCapacity;
 				} else {
 					mode = Mode.Invalid;
 				}
@@ -267,7 +294,43 @@ public class RuntimeWeaverParameters {
 			} else if (arg.startsWith("abortonzerok=")) {
 				String param = arg.substring("abortonzerok=".length());
 				abortOnZeroK = Boolean.parseBoolean(param);
+			} else if (arg.startsWith("capacity=")) {
+				capacityOption = arg.substring("capacity=".length());
+				capacity = parseCapacity(capacityOption);
+			} else if (arg.startsWith("compressmethods=")) {
+				compressMethods = Boolean.parseBoolean(arg.substring("compressmethods=".length()));
+			} else if (arg.startsWith("compressobjects=")) {
+				compressObjects = Boolean.parseBoolean(arg.substring("compressobjects=".length()));
+			} else if (arg.startsWith("keeplatest=")) {
+				keepLatest = Boolean.parseBoolean(arg.substring("keeplatest=".length()));
 			}
+		}
+	}
+
+	/**
+	 * 容量の指定を解釈する。K / M / G は 10 進（1K = 1,000、1M = 1,000,000、1G = 1,000,000,000）。
+	 * 末尾の B は省略できる（500MB、500M、500000000 はどれも同じ）。小数（1.5G）も受け付け、端数は切り捨てる。
+	 *
+	 * @param s 指定された文字列
+	 * @return 容量（バイト）。解釈できない、または 1 未満なら -1
+	 */
+	public static long parseCapacity(String s) {
+		if (s == null) return -1;
+		String t = s.trim().toUpperCase();
+		if (t.endsWith("B")) t = t.substring(0, t.length() - 1).trim();
+		if (t.isEmpty()) return -1;
+		long multiplier = 1;
+		char unit = t.charAt(t.length() - 1);
+		if (unit == 'K') multiplier = 1000L;
+		else if (unit == 'M') multiplier = 1000L * 1000L;
+		else if (unit == 'G') multiplier = 1000L * 1000L * 1000L;
+		if (multiplier != 1) t = t.substring(0, t.length() - 1).trim();
+		try {
+			java.math.BigDecimal value = new java.math.BigDecimal(t).multiply(java.math.BigDecimal.valueOf(multiplier));
+			long bytes = value.setScale(0, java.math.RoundingMode.FLOOR).longValueExact();
+			return (bytes >= 1) ? bytes : -1;
+		} catch (NumberFormatException | ArithmeticException e) {
+			return -1;
 		}
 	}
 
@@ -386,6 +449,32 @@ public class RuntimeWeaverParameters {
 
 	public boolean getAbortOnZeroK() {
 		return abortOnZeroK;
+	}
+
+	/**
+	 * @return 容量制御モードの容量 B（バイト）。未指定・不正な値なら -1
+	 */
+	public long getCapacity() {
+		return capacity;
+	}
+
+	/**
+	 * @return capacity= に指定された文字列。未指定なら null
+	 */
+	public String getCapacityOption() {
+		return capacityOption;
+	}
+
+	public boolean isCompressMethods() {
+		return compressMethods;
+	}
+
+	public boolean isCompressObjects() {
+		return compressObjects;
+	}
+
+	public boolean isKeepLatest() {
+		return keepLatest;
 	}
 
 	/**

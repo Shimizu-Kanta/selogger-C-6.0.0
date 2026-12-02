@@ -15,6 +15,7 @@ import org.objectweb.asm.ClassReader;
 
 import selogger.logging.Logging;
 import selogger.logging.io.BinaryStreamLogger;
+import selogger.logging.io.ByteCapacityLogger;
 import selogger.logging.io.DiscardLogger;
 import selogger.logging.io.EventFrequencyLogger;
 import selogger.logging.io.ExecuteBeforeLogger;
@@ -71,7 +72,7 @@ public class RuntimeWeaver implements ClassFileTransformer {
 	private long startTime;
 	
 
-	public enum Mode { BinaryStream, TextStream, Frequency, FixedSize, ExecuteBefore, Discard, Invalid, Proposed };
+	public enum Mode { BinaryStream, TextStream, Frequency, FixedSize, ExecuteBefore, Discard, Invalid, Proposed, ByteCapacity };
 	
 	
 	private RuntimeWeaverParameters params;
@@ -114,6 +115,22 @@ public class RuntimeWeaver implements ClassFileTransformer {
 
 			case Proposed:
 				logger = new ProposedMethodLogger(traceFile, params.getBufferSize(), params.getLeaveRate(), params.getShowBufferSize(), params.getPrometObjectRecordingStrategy(), params.isOutputJsonEnabled(), params.getKeepK(), params.getAbortOnZeroK(), logMessageFile);
+				break;
+
+			case ByteCapacity:
+				if (params.getCapacity() < 1) {
+					// 容量は必須。weaverlog を指定していないと気づけないので、標準エラーにも出す。
+					String msg = "SELogger: format=prometbyte requires a valid capacity (e.g. capacity=500M; K/M/G are decimal units)."
+							+ " Specified: " + params.getCapacityOption() + ". Logging is disabled.";
+					logMessageFile.log(msg);
+					System.err.println(msg);
+					logger = null;
+				} else {
+					if (!params.isOutputJsonEnabled()) {
+						logMessageFile.log("format=prometbyte supports JSON output only; json=false is ignored.");
+					}
+					logger = new ByteCapacityLogger(traceFile, params.getCapacity(), params.getLeaveRate(), params.isCompressMethods(), params.isCompressObjects(), params.isKeepLatest(), params.getPrometObjectRecordingStrategy(), logMessageFile);
+				}
 				break;
 			
 			case Frequency:
